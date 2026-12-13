@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Quick Switcher for Google Chat",
+  "version": "1.1.0",
+  "description": "Search chats, spaces, and people in Google Chat with Command-K or Ctrl-K, and start a direct message.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "google-chat-quick-switcher@arthursabintsev.local",
+      "strict_min_version": "115.0"
+    }
+  },
+  "incognito": "spanning",
+  "host_permissions": ["https://chat.google.com/*"],
+  "icons": {
+    "48": "icons/icon-48.png",
+    "96": "icons/icon-96.png",
+    "128": "icons/icon-128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://chat.google.com/*"],
+      "js": ["match.js", "content.js"],
+      "css": ["palette.css"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}

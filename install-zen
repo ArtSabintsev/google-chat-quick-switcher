@@ -1,0 +1,156 @@
+#!/bin/bash
+# Build and sideload Quick Switcher for Google Chat into the active Zen Browser profile (macOS & Linux).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+XPI="$ROOT/dist/google-chat-quick-switcher.xpi"
+TMP_XPI=""
+TMP_INSTALL=""
+trap 'rm -f "$TMP_XPI" "$TMP_INSTALL"' EXIT
+
+ID="$(python3 - "$ROOT/manifest.json" << 'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    manifest = json.load(handle)
+print(manifest["browser_specific_settings"]["gecko"]["id"])
+PY
+)"
+
+if [[ -n "${ZEN_PROFILE:-}" ]]; then
+  PROFILE="$ZEN_PROFILE"
+else
+  PROFILE="$(python3 << 'PY'
+import configparser, os, platform, sys
+
+home = os.path.expanduser("~")
+system = platform.system()
+if system == "Darwin":
+    zen_dirs = [os.path.join(home, "Library", "Application Support", "zen")]
+elif system == "Linux":
+    zen_dirs = [
+        os.path.join(home, ".zen"),
+        os.path.join(home, ".var", "app", "app.zen_browser.zen", ".zen"),
+        os.path.join(home, ".var", "app", "io.github.zen_browser.zen", ".zen"),
+    ]
+else:
+    sys.exit(f"Unsupported OS for auto-detection ({system}). Set ZEN_PROFILE=/path/to/profile.")
+
+checked = []
+for zen_dir in zen_dirs:
+    ini_path = os.path.join(zen_dir, "profiles.ini")
+    checked.append(ini_path)
+    if not os.path.isfile(ini_path):
+        continue
+
+    cfg = configparser.RawConfigParser()
+    cfg.read(ini_path)
+
+    candidates = []
+    for section in cfg.sections():
+        if section.startswith("Install") and cfg.has_option(section, "Default"):
+            raw = cfg.get(section, "Default")
+            path = raw if os.path.isabs(raw) else os.path.join(zen_dir, raw)
+            locked = cfg.get(section, "Locked", fallback="0") == "1"
+            candidates.append((os.path.isdir(path), locked, path))
+
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        if candidates[0][0]:
+            print(candidates[0][2])
+            sys.exit(0)
+
+    for section in cfg.sections():
+        if section.startswith("Profile") and cfg.get(section, "Default", fallback="0") == "1":
+            rel_path = cfg.get(section, "Path", fallback=None)
+            is_rel = cfg.get(section, "IsRelative", fallback="1") == "1"
+            if rel_path:
+                full = os.path.join(zen_dir, rel_path) if is_rel else rel_path
+                if os.path.isdir(full):
+                    print(full)
+                    sys.exit(0)
+
+sys.exit("Could not resolve an existing Zen profile. Checked: " + ", ".join(checked) + ". Set ZEN_PROFILE to override.")
+PY
+)"
+fi
+
+if [[ ! -d "$PROFILE" ]]; then
+  echo "Error: Zen profile directory does not exist: $PROFILE" >&2
+  exit 1
+fi
+
+mkdir -p "$ROOT/dist"
+TMP_XPI="$XPI.tmp.$$"
+rm -f "$TMP_XPI"
+(
+  cd "$ROOT"
+  zip -q -r -X "$TMP_XPI" manifest.json match.js content.js palette.css icons -x '*.DS_Store'
+)
+
+python3 - "$TMP_XPI" << 'PY'
+import json, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    bad = zf.testzip()
+    if bad is not None:
+        sys.exit("Corrupt zip entry: " + bad)
+    json.loads(zf.read("manifest.json").decode("utf-8"))
+PY
+
+mv -f "$TMP_XPI" "$XPI"
+
+mkdir -p "$PROFILE/extensions"
+TMP_INSTALL="$PROFILE/extensions/${ID}.xpi.tmp.$$"
+cp "$XPI" "$TMP_INSTALL"
+mv -f "$TMP_INSTALL" "$PROFILE/extensions/${ID}.xpi"
+
+USER_JS="$PROFILE/user.js"
+touch "$USER_JS"
+grep -Eq '^[[:space:]]*user_pref\("xpinstall\.signatures\.required",[[:space:]]*false\);' "$USER_JS" \
+  || printf '\n%s\n' 'user_pref("xpinstall.signatures.required", false);' >> "$USER_JS"
+grep -Eq '^[[:space:]]*user_pref\("extensions\.autoDisableScopes",[[:space:]]*0\);' "$USER_JS" \
+  || printf '%s\n' 'user_pref("extensions.autoDisableScopes", 0);' >> "$USER_JS"
+
+PREFS_CHANGED="$(python3 - "$PROFILE/extension-preferences.json" "$ID" << 'PY'
+import json, os, sys
+
+path, ext_id = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as handle:
+        original = json.load(handle)
+except FileNotFoundError:
+    original = {}
+
+data = json.loads(json.dumps(original))
+entry = data.get(ext_id) or {"permissions": [], "origins": [], "data_collection": []}
+perms = entry.setdefault("permissions", [])
+if "internal:privateBrowsingAllowed" not in perms:
+    perms.append("internal:privateBrowsingAllowed")
+origins = entry.setdefault("origins", [])
+if "https://chat.google.com/*" not in origins:
+    origins.append("https://chat.google.com/*")
+entry.setdefault("data_collection", [])
+data[ext_id] = entry
+
+if data == original:
+    print("unchanged")
+    sys.exit(0)
+
+tmp = f"{path}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(data, handle, indent=2)
+    handle.write("\n")
+os.replace(tmp, path)
+print("updated")
+PY
+)"
+
+echo "Installed ${ID} into:"
+echo "  $PROFILE/extensions/${ID}.xpi"
+if pgrep -x zen >/dev/null 2>&1 || pgrep -x zen-bin >/dev/null 2>&1; then
+  echo "Zen is currently running. Quit and reopen Zen to load the updated extension."
+  if [[ "$PREFS_CHANGED" == "updated" ]]; then
+    echo "Note: extension-preferences.json was updated while Zen was running; if permissions do not stick after restart, quit Zen and re-run ./install-zen."
+  fi
+else
+  echo "Reopen Zen to load the updated extension."
+fi
