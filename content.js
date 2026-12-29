@@ -4,13 +4,25 @@
   const match = globalThis.GChatMatch;
   const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
   const SKIP_TAGS = new Set(["STYLE", "SCRIPT", "NOSCRIPT", "TEMPLATE", "SVG"]);
+  const SVG_NS = "http://www.w3.org/2000/svg";
   const SEARCH_DEBOUNCE_MS = 160;
   const SEARCH_POLL_MS = 70;
-  const SEARCH_RELEVANT_SETTLE_MS = 180;
+  const SEARCH_RELEVANT_SETTLE_MS = 160;
+  const SEARCH_CHANGED_SETTLE_MS = 320;
   const SEARCH_TIMEOUT_MS = 1800;
+  const RECOVERY_POLL_MS = 60;
+  const RECOVERY_TIMEOUT_MS = 800;
+  const MAX_RECENT_KEYS = 30;
+  const MAX_UNDO_STATES = 50;
+  const LIST_PADDING_Y = 6;
 
   let palette = null;
   let suppressedKeyUp = { key: "", code: "", until: 0 };
+  let recoveryPoll = 0;
+
+  // Pure in-memory tab-session recency (never persisted to storage).
+  let recentKeys = [];
+  let lastKnownCurrentKey = "";
 
   window.addEventListener("keydown", onKeyDown, true);
   window.addEventListener("keypress", onKeyPress, true);
@@ -18,6 +30,9 @@
   window.addEventListener("paste", onPaste, true);
   window.addEventListener("copy", onCopy, true);
   window.addEventListener("cut", onCut, true);
+  window.addEventListener("compositionstart", onCompositionStart, true);
+  window.addEventListener("focusin", onFocusChange, true);
+  window.addEventListener("focusout", onFocusChange, true);
   window.addEventListener("message", onFrameMessage);
 
   function rememberSuppressedKeyUp(event) {
@@ -28,12 +43,40 @@
     };
   }
 
+  function recordRecentKey(key) {
+    if (!key) return;
+    recentKeys = [key, ...recentKeys.filter((existing) => existing !== key)].slice(0, MAX_RECENT_KEYS);
+  }
+
+  function focusNoScroll(element) {
+    if (!element || typeof element.focus !== "function") return;
+    try {
+      element.focus({ preventScroll: true });
+    } catch {
+      try {
+        element.focus();
+      } catch {
+        /* Ignore focus failures on detached/non-focusable elements. */
+      }
+    }
+  }
+
   function onFrameMessage(event) {
     if (event.origin !== location.origin) return;
     if (!event.data || event.data.source !== "gqs" || event.data.action !== "toggle") return;
     if (!isRelatedFrame(event.source)) return;
-    if (palette) closePalette();
-    else openPalette();
+    if (palette) {
+      closePalette();
+      return;
+    }
+    if (window === window.top && !hasChatUI() && !event.data.delegated) {
+      const child = findChatChildFrame(window, 0);
+      if (child) {
+        child.postMessage({ source: "gqs", action: "toggle", delegated: true }, location.origin);
+        return;
+      }
+    }
+    openPalette();
   }
 
   function isRelatedFrame(source) {
@@ -125,7 +168,7 @@
       const child = findChatChildFrame(window, 0);
       if (child) {
         rememberSuppressedKeyUp(event);
-        child.postMessage({ source: "gqs", action: "toggle" }, location.origin);
+        child.postMessage({ source: "gqs", action: "toggle", delegated: true }, location.origin);
         return;
       }
     }
@@ -188,6 +231,18 @@
     }
   }
 
+  function onCompositionStart(event) {
+    if (!palette || event.target === palette.input) return;
+    // Let OS IME compose cleanly inside palette.input instead of Chat's hidden search box.
+    focusNoScroll(palette.input);
+    updateProxyFocus();
+  }
+
+  function onFocusChange() {
+    if (!palette) return;
+    updateProxyFocus();
+  }
+
   function onPaste(event) {
     if (!palette || event.target === palette.input) return;
     takeKey(event);
@@ -219,6 +274,14 @@
     }
   }
 
+  function eventKeyCodeLetter(event) {
+    const key = event.key || "";
+    if (/^[a-z]$/i.test(key)) return key.toLowerCase();
+    const code = event.code || "";
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
+    return "";
+  }
+
   function isSwitcherShortcut(event) {
     if (event.repeat || event.isComposing || event.altKey || event.shiftKey) return false;
     if (Number(event.metaKey) + Number(event.ctrlKey) !== 1) return false;
@@ -227,32 +290,91 @@
     return false;
   }
 
+  function isSinglePrintableChar(key) {
+    if (!key) return false;
+    if (key.length === 1) return true;
+    return [...key].length === 1;
+  }
+
   function redirectTyping(event) {
-    if (event.isComposing || event.keyCode === 229) return false;
     if (event.target === palette.input) return false;
 
-    const key = event.key;
-    const lower = key.toLowerCase();
-    const chord = event.metaKey || event.ctrlKey;
+    const key = event.key || "";
+    if (key === "Dead" || event.isComposing || event.keyCode === 229) {
+      focusNoScroll(palette.input);
+      updateProxyFocus();
+      return false;
+    }
 
-    if (chord && !event.altKey && !event.shiftKey) {
-      if (lower === "a") {
+    const letter = eventKeyCodeLetter(event);
+    const primaryMod = IS_MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+
+    if (primaryMod && !event.altKey) {
+      if (!event.shiftKey && letter === "a") {
         takeKey(event);
-        palette.input.focus();
-        palette.input.select();
+        // Never focus palette.input here (Invariant #1: keep Chat Suggestions alive).
+        applyInputEdit("selectAll");
         return true;
       }
-      if (lower === "v" || lower === "c" || lower === "x") {
+      if (!event.shiftKey && (letter === "v" || letter === "c" || letter === "x")) {
         // Let the browser fire the clipboard event, which our capture-phase
         // paste/copy/cut listener intercepts and redirects to palette.input.
         return false;
       }
-      if (lower === "z" || lower === "y") {
+      if (letter === "z") {
         takeKey(event);
+        if (event.shiftKey) performRedo();
+        else performUndo();
         return true;
       }
-      if (IS_MAC && event.ctrlKey && !event.metaKey && (lower === "n" || lower === "p")) {
-        return false;
+      if (!IS_MAC && !event.shiftKey && letter === "y") {
+        takeKey(event);
+        performRedo();
+        return true;
+      }
+    }
+
+    if (IS_MAC && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+      if (letter === "n" || letter === "p") return false;
+      if (letter === "a") {
+        takeKey(event);
+        applyInputEdit("moveStart");
+        return true;
+      }
+      if (letter === "e") {
+        takeKey(event);
+        applyInputEdit("moveEnd");
+        return true;
+      }
+      if (letter === "u") {
+        takeKey(event);
+        applyInputEdit("backspaceLine");
+        return true;
+      }
+      if (letter === "w") {
+        takeKey(event);
+        applyInputEdit("backspaceWord");
+        return true;
+      }
+      if (letter === "b") {
+        takeKey(event);
+        applyInputEdit("moveLeft");
+        return true;
+      }
+      if (letter === "f") {
+        takeKey(event);
+        applyInputEdit("moveRight");
+        return true;
+      }
+      if (letter === "h") {
+        takeKey(event);
+        applyInputEdit("backspace");
+        return true;
+      }
+      if (letter === "d") {
+        takeKey(event);
+        applyInputEdit("delete");
+        return true;
       }
     }
 
@@ -266,54 +388,145 @@
 
     if (key === "Delete") {
       takeKey(event);
-      if ((IS_MAC && event.altKey) || (!IS_MAC && event.ctrlKey)) applyInputEdit("deleteWord");
+      if (IS_MAC && event.metaKey) applyInputEdit("deleteLine");
+      else if ((IS_MAC && event.altKey) || (!IS_MAC && event.ctrlKey)) applyInputEdit("deleteWord");
       else applyInputEdit("delete");
       return true;
     }
 
+    const shift = Boolean(event.shiftKey);
+
     if (key === "ArrowLeft") {
       takeKey(event);
-      if (IS_MAC && event.metaKey) applyInputEdit("moveStart");
-      else if ((IS_MAC && event.altKey) || (!IS_MAC && event.ctrlKey)) applyInputEdit("moveWordLeft");
-      else applyInputEdit("moveLeft");
+      if (IS_MAC && event.metaKey) applyInputEdit(shift ? "selectStart" : "moveStart");
+      else if ((IS_MAC && event.altKey) || (!IS_MAC && event.ctrlKey)) {
+        applyInputEdit(shift ? "selectWordLeft" : "moveWordLeft");
+      } else {
+        applyInputEdit(shift ? "selectLeft" : "moveLeft");
+      }
       return true;
     }
 
     if (key === "ArrowRight") {
       takeKey(event);
-      if (IS_MAC && event.metaKey) applyInputEdit("moveEnd");
-      else if ((IS_MAC && event.altKey) || (!IS_MAC && event.ctrlKey)) applyInputEdit("moveWordRight");
-      else applyInputEdit("moveRight");
+      if (IS_MAC && event.metaKey) applyInputEdit(shift ? "selectEnd" : "moveEnd");
+      else if ((IS_MAC && event.altKey) || (!IS_MAC && event.ctrlKey)) {
+        applyInputEdit(shift ? "selectWordRight" : "moveWordRight");
+      } else {
+        applyInputEdit(shift ? "selectRight" : "moveRight");
+      }
       return true;
     }
 
     if (key === "Home") {
       takeKey(event);
-      applyInputEdit("moveStart");
+      applyInputEdit(shift ? "selectStart" : "moveStart");
       return true;
     }
 
     if (key === "End") {
       takeKey(event);
-      applyInputEdit("moveEnd");
+      applyInputEdit(shift ? "selectEnd" : "moveEnd");
       return true;
     }
 
-    if (chord || event.altKey) return false;
-    if (key.length !== 1) return false;
-    takeKey(event);
-    applyInputEdit("insert", key);
-    return true;
+    const isAltGr =
+      (typeof event.getModifierState === "function" && event.getModifierState("AltGraph")) ||
+      (!IS_MAC && event.ctrlKey && event.altKey && !event.metaKey);
+    const isMacOptionChar = IS_MAC && event.altKey && !event.metaKey && !event.ctrlKey;
+    const isPlainChar = !event.metaKey && !event.ctrlKey && !event.altKey;
+
+    if ((isPlainChar || isAltGr || isMacOptionChar) && isSinglePrintableChar(key)) {
+      takeKey(event);
+      applyInputEdit("insert", key);
+      return true;
+    }
+
+    return false;
+  }
+
+  function snapshotInputState() {
+    const input = palette.input;
+    const value = input.value;
+    const start = input.selectionStart == null ? value.length : input.selectionStart;
+    const end = input.selectionEnd == null ? value.length : input.selectionEnd;
+    const direction = palette.selectionDirection || input.selectionDirection || "none";
+    return { value, start, end, direction };
+  }
+
+  function pushUndoState(state) {
+    if (!palette) return;
+    const stack = palette.undoStack;
+    const top = stack[stack.length - 1];
+    if (top && top.value === state.value && top.start === state.start && top.end === state.end) return;
+    stack.push(state);
+    if (stack.length > MAX_UNDO_STATES) stack.shift();
+    palette.redoStack.length = 0;
+  }
+
+  function applySnapshot(state) {
+    const input = palette.input;
+    input.value = state.value;
+    try {
+      input.setSelectionRange(state.start, state.end, state.direction || "none");
+    } catch {
+      input.selectionStart = state.start;
+      input.selectionEnd = state.end;
+    }
+    palette.selectionDirection = state.direction || "none";
+    palette.lastInputSnapshot = { ...state };
+    syncMirrorCaret();
+    palette.suppressUndoCapture = true;
+    try {
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    } finally {
+      palette.suppressUndoCapture = false;
+    }
+  }
+
+  function performUndo() {
+    if (!palette || !palette.undoStack.length) return;
+    const current = snapshotInputState();
+    const prev = palette.undoStack.pop();
+    palette.redoStack.push(current);
+    applySnapshot(prev);
+  }
+
+  function performRedo() {
+    if (!palette || !palette.redoStack.length) return;
+    const current = snapshotInputState();
+    const next = palette.redoStack.pop();
+    palette.undoStack.push(current);
+    applySnapshot(next);
   }
 
   function applyInputEdit(action, text) {
     const input = palette.input;
-    const next = match.editInputText(input.value, input.selectionStart, input.selectionEnd, action, text);
+    const prev = snapshotInputState();
+    const next = match.editInputText(prev.value, prev.start, prev.end, action, text, prev.direction);
+    if (next.changed) pushUndoState(prev);
     input.value = next.value;
-    input.selectionStart = next.start;
-    input.selectionEnd = next.end;
+    try {
+      input.setSelectionRange(next.start, next.end, next.direction || "none");
+    } catch {
+      input.selectionStart = next.start;
+      input.selectionEnd = next.end;
+    }
+    palette.selectionDirection = next.direction || "none";
+    syncMirrorCaret();
     if (next.changed) {
-      input.dispatchEvent(new Event("input", { bubbles: true }));
+      palette.lastInputSnapshot = {
+        value: next.value,
+        start: next.start,
+        end: next.end,
+        direction: palette.selectionDirection,
+      };
+      palette.suppressUndoCapture = true;
+      try {
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      } finally {
+        palette.suppressUndoCapture = false;
+      }
     }
   }
 
@@ -321,6 +534,7 @@
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       takeKey(event);
+      if (event.repeat) return;
       rememberSuppressedKeyUp(event);
       closePalette();
       return;
@@ -336,13 +550,13 @@
       return;
     }
     if (IS_MAC && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
-      const lower = event.key.toLowerCase();
-      if (lower === "n") {
+      const letter = eventKeyCodeLetter(event);
+      if (letter === "n") {
         takeKey(event);
         moveSelection("ArrowDown");
         return;
       }
-      if (lower === "p") {
+      if (letter === "p") {
         takeKey(event);
         moveSelection("ArrowUp");
         return;
@@ -350,8 +564,20 @@
     }
     if (event.key === "Enter") {
       takeKey(event);
+      if (event.repeat) return;
+      const item = palette.results[palette.selected];
+      if (!match.isSelectable(item)) {
+        if (palette.pendingSearch) {
+          const pending = palette.pendingSearch;
+          palette.pendingSearch = null;
+          window.clearTimeout(palette.timer);
+          palette.timer = 0;
+          runSearch(pending.token, pending.rawQuery, pending.remoteText);
+        }
+        return;
+      }
       rememberSuppressedKeyUp(event);
-      activate(palette.results[palette.selected]);
+      activate(item);
       return;
     }
     if (event.key === "Tab") takeKey(event);
@@ -362,8 +588,134 @@
     event.stopImmediatePropagation();
   }
 
+  function createSvg(size, viewBox, shapes) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("viewBox", viewBox);
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.75");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    for (const [tag, attrs] of shapes) {
+      const node = document.createElementNS(SVG_NS, tag);
+      for (const [attr, value] of Object.entries(attrs)) {
+        node.setAttribute(attr, value);
+      }
+      svg.appendChild(node);
+    }
+    return svg;
+  }
+
+  function iconSvg(kindKey, size) {
+    const s = size || 15;
+    switch (kindKey) {
+      case "search":
+        return createSvg(s, "0 0 16 16", [
+          ["circle", { cx: "7", cy: "7", r: "4.75" }],
+          ["path", { d: "M10.75 10.75L14 14" }],
+        ]);
+      case "clear":
+        return createSvg(s, "0 0 16 16", [
+          ["path", { d: "M4.5 4.5L11.5 11.5" }],
+          ["path", { d: "M11.5 4.5L4.5 11.5" }],
+        ]);
+      case "space":
+        return createSvg(s, "0 0 16 16", [
+          ["path", { d: "M6.2 3L4.8 13" }],
+          ["path", { d: "M11.2 3L9.8 13" }],
+          ["path", { d: "M3 6.2H13.2" }],
+          ["path", { d: "M2.8 9.8H13" }],
+        ]);
+      case "group":
+        return createSvg(s, "0 0 16 16", [
+          ["circle", { cx: "6", cy: "5.5", r: "2.2" }],
+          ["path", { d: "M2.2 13C2.5 10.8 4 9.5 6 9.5C8 9.5 9.5 10.8 9.8 13" }],
+          ["circle", { cx: "11", cy: "6.2", r: "1.7" }],
+          ["path", { d: "M10.8 9.8C12.3 9.9 13.5 11 13.8 12.8" }],
+        ]);
+      case "person":
+        return createSvg(s, "0 0 16 16", [
+          ["circle", { cx: "8", cy: "5.2", r: "2.6" }],
+          ["path", { d: "M3.2 13.2C3.7 10.8 5.6 9.5 8 9.5C10.4 9.5 12.3 10.8 12.8 13.2" }],
+        ]);
+      case "dm":
+      default:
+        return createSvg(s, "0 0 16 16", [
+          ["path", { d: "M3 4.5C3 3.67 3.67 3 4.5 3H11.5C12.33 3 13 3.67 13 4.5V9.5C13 10.33 12.33 11 11.5 11H6.5L3.6 13.2C3.3 13.4 3 13.2 3 12.8V4.5Z" }],
+        ]);
+    }
+  }
+
+  function itemIconKind(item) {
+    if (item.type === "more") return "search";
+    if (item.kind === "Person") return "person";
+    const bucket = match.kindBucket(item.kind);
+    if (bucket === "space") return "space";
+    if (bucket === "group") return "group";
+    return "dm";
+  }
+
+  function updateProxyFocus() {
+    if (!palette) return;
+    const proxied = document.activeElement !== palette.input;
+    palette.panel.classList.toggle("gqs-proxy-focus", proxied);
+    if (proxied) syncMirrorCaret();
+  }
+
+  function syncMirrorCaret() {
+    if (!palette || !palette.panel.classList.contains("gqs-proxy-focus")) return;
+    const input = palette.input;
+    const track = palette.mirrorTrack;
+    const val = input.value;
+    const start = input.selectionStart == null ? val.length : Math.max(0, Math.min(val.length, input.selectionStart));
+    const end = input.selectionEnd == null ? val.length : Math.max(start, Math.min(val.length, input.selectionEnd));
+    const dir = palette.selectionDirection || input.selectionDirection || "none";
+
+    track.replaceChildren();
+    let caretX = 0;
+
+    if (start === end) {
+      if (start > 0) track.appendChild(document.createTextNode(val.slice(0, start)));
+      const caret = document.createElement("span");
+      caret.className = "gqs-caret";
+      track.appendChild(caret);
+      if (start < val.length) track.appendChild(document.createTextNode(val.slice(start)));
+      caretX = caret.offsetParent === track ? caret.offsetLeft : caret.offsetLeft - track.offsetLeft;
+    } else {
+      if (start > 0) track.appendChild(document.createTextNode(val.slice(0, start)));
+      const sel = document.createElement("span");
+      sel.className = "gqs-sel";
+      sel.textContent = val.slice(start, end);
+      track.appendChild(sel);
+      if (end < val.length) track.appendChild(document.createTextNode(val.slice(end)));
+      const selOffset = sel.offsetParent === track ? sel.offsetLeft : sel.offsetLeft - track.offsetLeft;
+      caretX = dir === "backward" ? selOffset : selOffset + sel.offsetWidth;
+    }
+    caretX = Math.max(0, caretX);
+
+    const style = getComputedStyle(input);
+    const padLeft = parseFloat(style.paddingLeft) || 0;
+    const padRight = parseFloat(style.paddingRight) || 0;
+    const visibleWidth = input.clientWidth - padLeft - padRight;
+    if (visibleWidth > 0) {
+      const maxScroll = Math.max(0, track.scrollWidth - visibleWidth + 4);
+      let scroll = Math.min(input.scrollLeft, maxScroll);
+      if (caretX < scroll) scroll = caretX;
+      else if (caretX > scroll + visibleWidth - 4) scroll = caretX - visibleWidth + 4;
+      input.scrollLeft = Math.max(0, Math.min(scroll, maxScroll));
+    }
+    track.style.transform = input.scrollLeft > 0 ? "translateX(" + -input.scrollLeft + "px)" : "";
+  }
+
   function openPalette() {
     if (!document.documentElement) return;
+    if (recoveryPoll) {
+      window.clearInterval(recoveryPoll);
+      recoveryPoll = 0;
+    }
     suppressedKeyUp = { key: "", code: "", until: 0 };
     const previousFocus = document.activeElement instanceof Element ? document.activeElement : null;
     const root = document.createElement("div");
@@ -383,6 +735,24 @@
     panel.setAttribute("aria-label", "Search Google Chat");
     root.appendChild(panel);
 
+    const header = document.createElement("div");
+    header.className = "gqs-header";
+
+    const searchIcon = document.createElement("span");
+    searchIcon.className = "gqs-search-icon";
+    searchIcon.setAttribute("aria-hidden", "true");
+    searchIcon.appendChild(iconSvg("search", 16));
+
+    const inputWrap = document.createElement("div");
+    inputWrap.className = "gqs-input-wrap";
+
+    const mirror = document.createElement("div");
+    mirror.className = "gqs-mirror";
+    mirror.setAttribute("aria-hidden", "true");
+    const mirrorTrack = document.createElement("span");
+    mirrorTrack.className = "gqs-mirror-track";
+    mirror.appendChild(mirrorTrack);
+
     const input = document.createElement("input");
     input.className = "gqs-input";
     input.type = "text";
@@ -393,8 +763,45 @@
     input.placeholder = "Search chats, spaces, and people";
     input.autocomplete = "off";
     input.spellcheck = false;
-    input.addEventListener("input", scheduleSearch);
-    panel.appendChild(input);
+    input.addEventListener("input", onPaletteInput);
+    input.addEventListener("select", syncNativeSelectionState);
+    input.addEventListener("keyup", syncNativeSelectionState);
+    input.addEventListener("mouseup", syncNativeSelectionState);
+
+    inputWrap.append(mirror, input);
+
+    const clearBtn = document.createElement("button");
+    clearBtn.className = "gqs-clear";
+    clearBtn.type = "button";
+    clearBtn.tabIndex = -1;
+    clearBtn.setAttribute("aria-label", "Clear search");
+    clearBtn.hidden = true;
+    clearBtn.appendChild(iconSvg("clear", 14));
+    clearBtn.addEventListener("mousedown", (event) => event.preventDefault());
+    clearBtn.addEventListener("click", () => {
+      if (!palette) return;
+      if (palette.input.value) {
+        pushUndoState(snapshotInputState());
+        palette.input.value = "";
+        palette.selectionDirection = "none";
+        palette.lastInputSnapshot = { value: "", start: 0, end: 0, direction: "none" };
+        palette.suppressUndoCapture = true;
+        try {
+          palette.input.dispatchEvent(new Event("input", { bubbles: true }));
+        } finally {
+          palette.suppressUndoCapture = false;
+        }
+      }
+      focusNoScroll(palette.input);
+      updateProxyFocus();
+    });
+
+    const progress = document.createElement("div");
+    progress.className = "gqs-progress";
+    progress.setAttribute("aria-hidden", "true");
+
+    header.append(searchIcon, inputWrap, clearBtn, progress);
+    panel.appendChild(header);
 
     const list = document.createElement("div");
     list.className = "gqs-list";
@@ -406,7 +813,9 @@
     foot.className = "gqs-foot";
     const hints = document.createElement("div");
     hints.className = "gqs-foot-hints";
-    hints.append(hint(["↑", "↓"], "move"), hint(["↵"], "open"), hint(["esc"], "close"));
+    const filterHint = hint(["@", "#"], "filter");
+    filterHint.className = "gqs-hint-extra";
+    hints.append(hint(["↑", "↓"], "move"), hint(["↵"], "open"), hint(["esc"], "close"), filterHint);
     const footStatus = document.createElement("span");
     footStatus.className = "gqs-foot-status";
     footStatus.setAttribute("aria-live", "polite");
@@ -415,21 +824,44 @@
 
     document.documentElement.classList.add("gqs-open");
     document.documentElement.appendChild(root);
+
+    const conversations = collectConversations();
+    const currentConv = conversations.find((c) => c.isCurrent);
+    const currentKey = currentConv ? match.conversationKey(currentConv) : "";
+    if (currentKey) {
+      if (lastKnownCurrentKey && lastKnownCurrentKey !== currentKey) {
+        recordRecentKey(lastKnownCurrentKey);
+      }
+      recordRecentKey(currentKey);
+      lastKnownCurrentKey = currentKey;
+    }
+
     const search = findSearch();
     palette = {
       root,
+      panel,
       input,
+      mirrorTrack,
+      clearBtn,
       list,
       footStatus,
-      conversations: collectConversations(),
+      conversations,
+      currentKey,
       results: [],
       selected: 0,
       userMovedSelection: false,
+      selectionDirection: "none",
+      undoStack: [],
+      redoStack: [],
+      lastInputSnapshot: { value: "", start: 0, end: 0, direction: "none" },
+      suppressUndoCapture: false,
       token: 0,
       timer: 0,
       poll: 0,
+      pendingSearch: null,
       searching: false,
       lastRemoteQuery: "",
+      lastRemoteApplied: false,
       previousSearch: search ? search.value : "",
       previousFocus,
       touchedSearch: false,
@@ -437,7 +869,26 @@
       navigated: false,
     };
     scheduleSearch();
-    input.focus();
+    focusNoScroll(input);
+    updateProxyFocus();
+  }
+
+  function syncNativeSelectionState() {
+    if (!palette || document.activeElement !== palette.input) return;
+    palette.selectionDirection = palette.input.selectionDirection || "none";
+  }
+
+  function onPaletteInput() {
+    if (!palette) return;
+    if (!palette.suppressUndoCapture) {
+      if (palette.lastInputSnapshot && palette.lastInputSnapshot.value !== palette.input.value) {
+        pushUndoState(palette.lastInputSnapshot);
+      }
+      palette.lastInputSnapshot = snapshotInputState();
+    }
+    palette.clearBtn.hidden = !palette.input.value;
+    syncMirrorCaret();
+    scheduleSearch();
   }
 
   function hint(keys, label) {
@@ -454,7 +905,8 @@
   function setSearching(active) {
     if (!palette) return;
     palette.searching = Boolean(active);
-    palette.footStatus.textContent = active ? "Searching directory…" : "";
+    palette.panel.classList.toggle("gqs-searching", palette.searching);
+    palette.footStatus.textContent = palette.searching ? "Searching directory…" : "";
   }
 
   function closePalette() {
@@ -472,38 +924,56 @@
     palette = null;
     if (!keepSearch && touchedSearch) restoreSearch(previousSearch);
     if (!keepSearch && !navigated && match.shouldRestoreFocus(candidate, search, touchedSearch)) {
-      try {
-        candidate.focus();
-      } catch {
-        /* Ignore focus errors on elements that became non-focusable. */
-      }
+      focusNoScroll(candidate);
     }
+  }
+
+  function rankOptions() {
+    return {
+      recentKeys: recentKeys.slice(),
+      currentKey: palette ? palette.currentKey : "",
+    };
   }
 
   function scheduleSearch() {
     if (!palette) return;
-    const query = palette.input.value;
-    const trimmed = query.trim();
+    const rawQuery = palette.input.value;
+    const parsed = match.parseQuery(rawQuery);
+    const trimmed = rawQuery.trim();
+    const remoteText = parsed.text;
 
-    if (trimmed && trimmed === palette.lastRemoteQuery && !palette.searching) {
+    palette.clearBtn.hidden = !rawQuery;
+
+    if (
+      remoteText &&
+      trimmed === palette.lastRemoteQuery &&
+      palette.lastRemoteApplied &&
+      !palette.searching &&
+      findSuggestionsBox()
+    ) {
       return;
     }
 
+    palette.lastRemoteQuery = "";
+    palette.lastRemoteApplied = false;
+
     const token = ++palette.token;
     window.clearTimeout(palette.timer);
+    palette.timer = 0;
     window.clearInterval(palette.poll);
+    palette.poll = 0;
+    palette.pendingSearch = null;
     palette.userMovedSelection = false;
 
-    const local = localResults(query);
+    const local = localResults(rawQuery);
     palette.results = local;
-    if (trimmed && !local.length) {
+    if (remoteText && !local.length) {
       palette.results = [{ type: "status", name: "Searching people and chats", detail: "", kind: "Search", busy: true }];
     }
     palette.selected = 0;
     paintResults();
 
-    if (!trimmed) {
-      palette.lastRemoteQuery = "";
+    if (!remoteText) {
       setSearching(false);
       if (palette.touchedSearch) {
         const search = findSearch();
@@ -511,12 +981,12 @@
           writeSearch(search, palette.previousSearch || "");
         }
       }
-      palette.input.focus();
+      focusNoScroll(palette.input);
+      updateProxyFocus();
       return;
     }
 
     if (!findSearch()) {
-      palette.lastRemoteQuery = "";
       setSearching(false);
       if (!local.length) {
         palette.results = [{ type: "status", name: "No matches", detail: "Try another name", kind: "Search" }];
@@ -526,20 +996,34 @@
     }
 
     setSearching(true);
-    palette.timer = window.setTimeout(() => runSearch(token, trimmed), SEARCH_DEBOUNCE_MS);
+    palette.pendingSearch = { token, rawQuery, remoteText };
+    palette.timer = window.setTimeout(() => {
+      if (!palette || token !== palette.token) return;
+      palette.timer = 0;
+      palette.pendingSearch = null;
+      runSearch(token, rawQuery, remoteText);
+    }, SEARCH_DEBOUNCE_MS);
   }
 
-  function localResults(query) {
-    return match.rank(query, palette.conversations, query.trim() ? 8 : 12).map((conversation) => ({
+  function localResults(rawQuery) {
+    const parsed = match.parseQuery(rawQuery);
+    const limit = parsed.text ? 8 : 12;
+    return match.rank(rawQuery, palette.conversations, limit, rankOptions()).map((conversation) => ({
       type: "sidebar",
       name: conversation.name,
       detail: conversation.detail,
       kind: conversation.kind,
       element: conversation.element,
+      href: conversation.href,
+      unread: Boolean(conversation.unread),
+      unreadCount: conversation.unreadCount || 0,
+      mentioned: Boolean(conversation.mentioned),
+      hasDraft: Boolean(conversation.hasDraft),
+      isCurrent: Boolean(conversation.isCurrent),
     }));
   }
 
-  function runSearch(token, query) {
+  function runSearch(token, rawQuery, remoteText) {
     if (!palette || token !== palette.token) return;
     const input = findSearch();
     if (!input) {
@@ -548,7 +1032,8 @@
       return;
     }
     const before = suggestionEntries(input).map((entry) => entry.label).join("\n");
-    writeSearch(input, query);
+    const sameInputBefore = match.normalize(input.value) === match.normalize(remoteText);
+    writeSearch(input, remoteText);
     const started = Date.now();
     let signature = "";
     let stableAt = started;
@@ -567,21 +1052,27 @@
         return;
       }
       const now = Date.now();
-      const relevant = match.suggestionsMatchQuery(labels, query);
-      const settled = relevant && now - stableAt >= SEARCH_RELEVANT_SETTLE_MS;
+      const relevant = match.suggestionsMatchQuery(labels, rawQuery);
+      const conflict = match.suggestionsConflictWithQuery(labels, rawQuery);
+      const settledRelevant = relevant && now - stableAt >= SEARCH_RELEVANT_SETTLE_MS;
+      const settledChanged =
+        !conflict && joined !== before && entries.length > 0 && now - stableAt >= SEARCH_CHANGED_SETTLE_MS;
       const timedOut = now - started >= SEARCH_TIMEOUT_MS;
 
-      if (settled || timedOut) {
+      if (settledRelevant || settledChanged || timedOut) {
         window.clearInterval(pollId);
         if (palette.poll === pollId) palette.poll = 0;
         setSearching(false);
-        const stale = match.suggestionsConflictWithQuery(labels, query) || (!relevant && joined === before);
+        const stale =
+          conflict ||
+          (!relevant && joined === before && !(sameInputBefore && entries.length > 0));
         if (stale) {
           finishWithoutSuggestions();
           return;
         }
-        palette.lastRemoteQuery = query;
-        applySuggestions(query, entries);
+        palette.lastRemoteQuery = rawQuery.trim();
+        palette.lastRemoteApplied = true;
+        applySuggestions(rawQuery, entries);
       }
     }, SEARCH_POLL_MS);
     palette.poll = pollId;
@@ -598,10 +1089,11 @@
 
   function itemSelectionKey(item) {
     if (!item || !match.isSelectable(item)) return "";
-    return [match.normalize(item.name), match.normalize(item.detail)].join("\n");
+    if (item.type === "more") return "more\n" + match.normalize(item.detail);
+    return [match.conversationKey(item), match.normalize(item.detail)].join("\n");
   }
 
-  function applySuggestions(query, entries) {
+  function applySuggestions(rawQuery, entries) {
     if (!palette) return;
     const previousKey = palette.userMovedSelection ? itemSelectionKey(palette.results[palette.selected]) : "";
     const suggestions = [];
@@ -620,8 +1112,8 @@
       if (row.type === "more") more.push(row);
       else suggestions.push(row);
     }
-    const local = localResults(query);
-    palette.results = match.mergeResults(suggestions, local, more, 12);
+    const local = localResults(rawQuery);
+    palette.results = match.mergeResults(suggestions, local, more, 12, rawQuery, rankOptions());
     if (!palette.results.length) {
       palette.results = [{ type: "status", name: "No matches", detail: "Try another name or email", kind: "Search" }];
     }
@@ -635,7 +1127,7 @@
   }
 
   function renderHighlightedText(container, text, query) {
-    const ranges = match.matchRanges(query, text);
+    const ranges = query ? match.matchRanges(query, text) : [];
     if (!ranges.length) {
       container.textContent = text;
       return;
@@ -652,35 +1144,84 @@
     if (cursor < text.length) container.appendChild(document.createTextNode(text.slice(cursor)));
   }
 
+  function sectionLabelForEmpty(item, recentSet, scope) {
+    if ((item.mentioned || item.unread) && !item.isCurrent) return "Unread";
+    if (!item.isCurrent && recentSet.has(match.conversationKey(item))) return "Recent";
+    if (scope === "space") return "Spaces";
+    if (scope === "dm") return "Direct messages";
+    return "Chats";
+  }
+
   function paintResults() {
     const list = palette.list;
     list.replaceChildren();
     list.removeAttribute("aria-busy");
+    const rawQuery = palette.input.value;
+    const parsedQuery = match.parseQuery(rawQuery);
+    const highlightQuery = parsedQuery.text;
+
     if (!palette.results.length) {
-      appendStatus("No chats are visible yet. Type a name to search people.");
+      if (parsedQuery.scope === "space") {
+        appendStatus("No spaces found", "Type a space name to search directory");
+      } else if (parsedQuery.scope === "dm") {
+        appendStatus("No direct messages found", "Type a name or email to search people");
+      } else {
+        appendStatus("No chats are visible yet", "Type a name to search people");
+      }
       return;
     }
     if (palette.results.every((item) => !match.isSelectable(item))) {
       const item = palette.results[0];
       if (item.busy) list.setAttribute("aria-busy", "true");
-      appendStatus(item.detail ? item.name + ". " + item.detail : item.name);
+      appendStatus(item.name, item.detail, Boolean(item.busy));
       return;
     }
-    const query = palette.input.value.trim();
+
+    let sectionLabels = null;
+    if (!highlightQuery) {
+      const recentSet = new Set(recentKeys);
+      const computed = palette.results.map((item) => sectionLabelForEmpty(item, recentSet, parsedQuery.scope));
+      if (new Set(computed).size >= 2) sectionLabels = computed;
+    }
+
+    let lastSection = "";
     palette.results.forEach((item, index) => {
+      if (sectionLabels) {
+        const sec = sectionLabels[index];
+        if (sec !== lastSection) {
+          const heading = document.createElement("div");
+          heading.className = "gqs-section";
+          heading.setAttribute("role", "presentation");
+          heading.textContent = sec;
+          list.appendChild(heading);
+          lastSection = sec;
+        }
+      }
+
       const row = document.createElement("button");
       row.type = "button";
-      row.className = "gqs-row" + (index === palette.selected ? " gqs-active" : "");
+      let rowClass = "gqs-row";
+      if (index === palette.selected) rowClass += " gqs-active";
+      if (item.unread || item.mentioned) rowClass += " gqs-unread";
+      if (item.isCurrent) rowClass += " gqs-current";
+      if (item.type === "more") rowClass += " gqs-row-more";
+      row.className = rowClass;
       row.setAttribute("role", "option");
       row.setAttribute("aria-selected", index === palette.selected ? "true" : "false");
       row.id = "gqs-option-" + index;
+
+      const kindIconKey = itemIconKind(item);
+      const icon = document.createElement("span");
+      icon.className = "gqs-icon gqs-icon-" + kindIconKey;
+      icon.setAttribute("aria-hidden", "true");
+      icon.appendChild(iconSvg(kindIconKey, 15));
 
       const copy = document.createElement("span");
       copy.className = "gqs-copy";
       const name = document.createElement("div");
       name.className = "gqs-name";
-      if (query && item.type !== "more" && match.isSelectable(item)) {
-        renderHighlightedText(name, item.name, query);
+      if (highlightQuery && item.type !== "more" && match.isSelectable(item)) {
+        renderHighlightedText(name, item.name, highlightQuery);
       } else {
         name.textContent = item.name;
       }
@@ -688,13 +1229,59 @@
       if (item.detail) {
         const detail = document.createElement("div");
         detail.className = "gqs-detail";
-        detail.textContent = item.detail;
+        if (highlightQuery && item.type !== "more" && match.isSelectable(item)) {
+          renderHighlightedText(detail, item.detail, highlightQuery);
+        } else {
+          detail.textContent = item.detail;
+        }
         copy.appendChild(detail);
+      }
+
+      const meta = document.createElement("span");
+      meta.className = "gqs-meta";
+      if (item.mentioned) {
+        const mentionBadge = document.createElement("span");
+        mentionBadge.className = "gqs-badge gqs-badge-mention";
+        mentionBadge.textContent = "Mention";
+        meta.appendChild(mentionBadge);
+      }
+      if (item.unread) {
+        if (item.unreadCount > 0) {
+          const count = document.createElement("span");
+          count.className = "gqs-unread-count";
+          count.textContent = item.unreadCount > 99 ? "99+" : String(item.unreadCount);
+          meta.appendChild(count);
+        } else {
+          const dot = document.createElement("span");
+          dot.className = "gqs-unread-dot";
+          dot.setAttribute("aria-hidden", "true");
+          meta.appendChild(dot);
+        }
+      }
+      if (item.hasDraft) {
+        const draftBadge = document.createElement("span");
+        draftBadge.className = "gqs-badge gqs-badge-draft";
+        draftBadge.textContent = "Draft";
+        meta.appendChild(draftBadge);
+      }
+      if (item.isCurrent) {
+        const currentBadge = document.createElement("span");
+        currentBadge.className = "gqs-badge gqs-badge-current";
+        currentBadge.textContent = "Current";
+        meta.appendChild(currentBadge);
       }
       const kind = document.createElement("span");
       kind.className = "gqs-kind";
       kind.textContent = item.kind;
-      row.append(copy, kind);
+      meta.appendChild(kind);
+
+      const enterHint = document.createElement("span");
+      enterHint.className = "gqs-enter-hint";
+      enterHint.setAttribute("aria-hidden", "true");
+      enterHint.textContent = "↵";
+      meta.appendChild(enterHint);
+
+      row.append(icon, copy, meta);
 
       row.addEventListener("mousemove", (event) => {
         if (!palette || !match.isSelectable(item)) return;
@@ -709,15 +1296,28 @@
     });
 
     const active = list.querySelector(".gqs-active");
-    palette.input.setAttribute("aria-activedescendant", active ? active.id : "");
-    if (active) keepRowVisible(active);
+    if (active) {
+      palette.input.setAttribute("aria-activedescendant", active.id);
+      keepRowVisible(active);
+    } else {
+      palette.input.removeAttribute("aria-activedescendant");
+    }
   }
 
-  function appendStatus(text) {
-    const status = document.createElement("p");
-    status.className = "gqs-empty";
+  function appendStatus(titleText, detailText, busy) {
+    const status = document.createElement("div");
+    status.className = "gqs-empty" + (busy ? " gqs-empty-busy" : "");
     status.setAttribute("role", "status");
-    status.textContent = text;
+    const title = document.createElement("div");
+    title.className = "gqs-empty-title";
+    title.textContent = titleText;
+    status.appendChild(title);
+    if (detailText) {
+      const detail = document.createElement("div");
+      detail.className = "gqs-empty-detail";
+      detail.textContent = detailText;
+      status.appendChild(detail);
+    }
     palette.list.appendChild(status);
     palette.input.removeAttribute("aria-activedescendant");
   }
@@ -727,10 +1327,10 @@
     const listRect = list.getBoundingClientRect();
     const rowRect = row.getBoundingClientRect();
     if (listRect.height <= 0) return;
-    if (rowRect.top < listRect.top) {
-      list.scrollTop -= listRect.top - rowRect.top;
-    } else if (rowRect.bottom > listRect.bottom) {
-      list.scrollTop += rowRect.bottom - listRect.bottom;
+    if (rowRect.top < listRect.top + LIST_PADDING_Y) {
+      list.scrollTop -= listRect.top + LIST_PADDING_Y - rowRect.top;
+    } else if (rowRect.bottom > listRect.bottom - LIST_PADDING_Y) {
+      list.scrollTop += rowRect.bottom - (listRect.bottom - LIST_PADDING_Y);
     }
   }
 
@@ -750,44 +1350,125 @@
       row.setAttribute("aria-selected", active ? "true" : "false");
     });
     const activeRow = rows[index];
-    palette.input.setAttribute("aria-activedescendant", activeRow ? activeRow.id : "");
-    if (activeRow) keepRowVisible(activeRow);
+    if (activeRow) {
+      palette.input.setAttribute("aria-activedescendant", activeRow.id);
+      keepRowVisible(activeRow);
+    } else {
+      palette.input.removeAttribute("aria-activedescendant");
+    }
+  }
+
+  function recordActivatedConversation(item) {
+    if (!palette || !item || item.type === "more") return;
+    const activeKey = match.conversationKey(item);
+    if (palette.currentKey && palette.currentKey !== activeKey) {
+      recordRecentKey(palette.currentKey);
+    }
+    if (activeKey) {
+      recordRecentKey(activeKey);
+      lastKnownCurrentKey = activeKey;
+    }
   }
 
   function activate(item) {
-    if (!match.isSelectable(item)) return;
+    if (!palette || !match.isSelectable(item)) return;
     if (item.type === "suggestion" || item.type === "more") {
+      const remoteText = match.parseQuery(palette.input.value).text;
+      recordActivatedConversation(item);
       palette.keepSearch = true;
       const searchInput = findSearch();
       closePalette();
       const clicked = clickSuggestion(item, searchInput);
-      if (!clicked && item.type === "more" && searchInput && searchInput.isConnected) {
-        searchInput.focus();
-        pressKey(searchInput, "Enter");
+      if (!clicked && searchInput && searchInput.isConnected) {
+        if (item.type === "more") {
+          if (remoteText && searchInput.value !== remoteText) writeSearch(searchInput, remoteText);
+          focusNoScroll(searchInput);
+          pressKey(searchInput, "Enter");
+        } else if (remoteText) {
+          recoverAndClickSuggestion(item, searchInput, remoteText);
+        }
       }
       return;
     }
+    recordActivatedConversation(item);
     const element = resolveConversation(item);
     palette.navigated = true;
     closePalette();
     openConversation(element);
   }
 
+  function recoverAndClickSuggestion(item, searchInput, remoteText) {
+    const want = match.suggestionIdentity(item.label);
+    if (!want || !searchInput || !searchInput.isConnected) return;
+    if (recoveryPoll) {
+      window.clearInterval(recoveryPoll);
+      recoveryPoll = 0;
+    }
+    writeSearch(searchInput, remoteText);
+    const started = Date.now();
+    const pollId = window.setInterval(() => {
+      if (palette || !searchInput.isConnected) {
+        window.clearInterval(pollId);
+        if (recoveryPoll === pollId) recoveryPoll = 0;
+        return;
+      }
+      if (clickSuggestion({ label: item.label, element: null }, searchInput)) {
+        window.clearInterval(pollId);
+        if (recoveryPoll === pollId) recoveryPoll = 0;
+        return;
+      }
+      if (Date.now() - started >= RECOVERY_TIMEOUT_MS) {
+        window.clearInterval(pollId);
+        if (recoveryPoll === pollId) recoveryPoll = 0;
+      }
+    }, RECOVERY_POLL_MS);
+    recoveryPoll = pollId;
+  }
+
   function resolveConversation(item) {
     if (item.element && item.element.isConnected) return item.element;
-    const want = match.normalize(item.name);
-    const live = collectConversations().find((candidate) => match.normalize(candidate.name) === want);
-    return live && live.element && live.element.isConnected ? live.element : null;
+    const live = collectConversations();
+    if (item.href) {
+      const byHref = live.find((candidate) => candidate.href && candidate.href === item.href);
+      if (byHref && byHref.element && byHref.element.isConnected) return byHref.element;
+    }
+    const wantKey = match.conversationKey(item);
+    if (wantKey) {
+      const exactKind = live.find(
+        (candidate) => match.conversationKey(candidate) === wantKey && candidate.kind === item.kind
+      );
+      if (exactKind && exactKind.element && exactKind.element.isConnected) return exactKind.element;
+      const byKey = live.find((candidate) => match.conversationKey(candidate) === wantKey);
+      if (byKey && byKey.element && byKey.element.isConnected) return byKey.element;
+    }
+    const wantName = match.normalize(item.name);
+    const byName = live.find((candidate) => match.normalize(candidate.name) === wantName);
+    return byName && byName.element && byName.element.isConnected ? byName.element : null;
+  }
+
+  function isInsideButton(element, scope) {
+    let cur = element;
+    while (cur && cur !== scope) {
+      if (
+        (cur.tagName || "").toUpperCase() === "BUTTON" ||
+        (cur.getAttribute && cur.getAttribute("role") === "button")
+      ) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
   }
 
   function activationTarget(scope) {
-    return (
+    const direct =
       scope.querySelector("a[href]:not([href^='javascript:'])") ||
-      scope.querySelector("[role='link']") ||
-      scope.querySelector("[jsaction*='click']:not([role='button'])") ||
-      scope.querySelector("[tabindex='0']:not([role='button'])") ||
-      scope
-    );
+      scope.querySelector("[role='link']");
+    if (direct && !isInsideButton(direct, scope)) return direct;
+    for (const candidate of scope.querySelectorAll("[jsaction*='click'], [tabindex='0']")) {
+      if (!isInsideButton(candidate, scope)) return candidate;
+    }
+    return scope;
   }
 
   // Chat opens a sidebar row on Enter while that row is focused. A bare click on
@@ -809,15 +1490,15 @@
     let target = activationTarget(scope);
     if (rect.width > 0 && rect.height > 0) {
       const hit = document.elementFromPoint(x, y);
-      if (hit && (hit === scope || scope.contains(hit))) {
+      if (hit && (hit === scope || scope.contains(hit)) && !isInsideButton(hit, scope)) {
         const candidate = hit.closest("[role='link'], a[href], [jsaction], [tabindex='0']");
         if (
           candidate &&
           (candidate === scope || scope.contains(candidate)) &&
-          candidate.getAttribute("role") !== "button"
+          !isInsideButton(candidate, scope)
         ) {
           target = candidate;
-        } else if (hit.getAttribute("role") !== "button") {
+        } else {
           target = hit;
         }
       }
@@ -826,11 +1507,8 @@
     const beforeHref = location.href;
     pointerClickAt(target, x, y);
     if (location.href !== beforeHref) return;
-    try {
-      target.focus({ preventScroll: true });
-    } catch {
-      /* The row can reject focus. Enter still goes to the click target. */
-    }
+    if (!target.isConnected) return;
+    focusNoScroll(target);
     pressKey(target, "Enter");
   }
 
@@ -878,6 +1556,59 @@
     }
   }
 
+  function isSameConversationUrl(candidateHref, currentHref) {
+    try {
+      const a = new URL(candidateHref, currentHref);
+      const b = new URL(currentHref);
+      if (a.origin !== b.origin) return false;
+      if (a.hash && b.hash && a.hash === b.hash && a.hash.length > 2) return true;
+      if (a.pathname === b.pathname && /\/(dm|room|space|chat)\/[^/]+/i.test(a.pathname)) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  function isCurrentConversation(item, link, anchor) {
+    if (item.getAttribute("aria-current") === "page" || item.getAttribute("aria-selected") === "true") return true;
+    if (link && (link.getAttribute("aria-current") === "page" || link.getAttribute("aria-selected") === "true")) {
+      return true;
+    }
+    if (anchor && anchor.href && isSameConversationUrl(anchor.href, location.href)) return true;
+    return false;
+  }
+
+  function isBoldElement(node) {
+    if (!node || node.nodeType !== 1) return false;
+    try {
+      const weight = getComputedStyle(node).fontWeight;
+      if (weight === "bold" || weight === "bolder") return true;
+      const numeric = parseInt(weight, 10);
+      return Number.isFinite(numeric) && numeric >= 600;
+    } catch {
+      return false;
+    }
+  }
+
+  function collectRowAriaLabel(item, link) {
+    const parts = [];
+    const seen = new Set();
+    const push = (val) => {
+      const trimmed = (val || "").replace(/\s+/g, " ").trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      parts.push(trimmed);
+    };
+    push(item.getAttribute("aria-label"));
+    if (link) push(link.getAttribute("aria-label"));
+    for (const labeled of item.querySelectorAll("[aria-label]")) {
+      if (labeled === link || isInsideButton(labeled, item)) continue;
+      const text = (labeled.getAttribute("aria-label") || "").trim();
+      if (/\b(unread|mention|draft|direct|group|space)\b/i.test(text)) push(text);
+    }
+    return parts.join(" ");
+  }
+
   function collectConversations() {
     const found = [];
     const seen = new Set();
@@ -887,21 +1618,47 @@
       const listRect = list ? list.getBoundingClientRect() : null;
       const labels = listLabels(item);
       if (!match.acceptConversationRow(labels, item.getBoundingClientRect(), listRect)) continue;
-      const ariaLabel = item.getAttribute("aria-label") || "";
-      let parsed = match.conversationFromLeaves(leafTexts(item, false), ariaLabel, labels);
+      const link = item.querySelector("[role='link'], a[href]");
+      const anchor = item.querySelector("a[href]:not([href^='javascript:'])");
+      const ariaLabel = collectRowAriaLabel(item, link);
+
+      let leafData = leafTextsWithNodes(item, false);
+      let parsed = match.conversationFromLeaves(leafData.texts, ariaLabel, labels);
       if (!parsed) {
-        parsed = match.conversationFromLeaves(leafTexts(item, true), ariaLabel, labels);
+        leafData = leafTextsWithNodes(item, true);
+        parsed = match.conversationFromLeaves(leafData.texts, ariaLabel, labels);
       }
       if (!parsed || match.isSkippableName(parsed.name)) continue;
-      const key = match.normalize(parsed.name) + "\n" + parsed.kind;
-      if (seen.has(key)) continue;
+
+      const key = match.conversationKey(parsed);
+      if (!key || seen.has(key)) continue;
       seen.add(key);
-      const link = item.querySelector("[role='link'], a[href]");
+
+      let unread = Boolean(parsed.unread);
+      if (!unread) {
+        if (item.getAttribute("data-unread") === "true") {
+          unread = true;
+        } else {
+          const nameNorm = match.normalize(parsed.name);
+          const nameEntry = leafData.entries.find((entry) => match.normalize(entry.text) === nameNorm);
+          if (nameEntry && isBoldElement(nameEntry.node)) unread = true;
+        }
+      }
+
+      const href = anchor ? anchor.getAttribute("href") || "" : "";
+      const isCurrent = isCurrentConversation(item, link, anchor);
+
       found.push({
         name: parsed.name,
         detail: "",
         kind: parsed.kind,
         element: link || item,
+        href,
+        unread,
+        unreadCount: parsed.unreadCount || 0,
+        mentioned: Boolean(parsed.mentioned),
+        hasDraft: Boolean(parsed.hasDraft),
+        isCurrent,
       });
     }
     return found;
@@ -917,8 +1674,8 @@
     return labels.join(" ");
   }
 
-  function leafTexts(root, includeAriaHidden) {
-    const out = [];
+  function leafTextsWithNodes(root, includeAriaHidden) {
+    const entries = [];
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
       acceptNode(node) {
         if (SKIP_TAGS.has((node.tagName || "").toUpperCase())) return NodeFilter.FILTER_REJECT;
@@ -939,15 +1696,15 @@
       }
       if (!hasElementChild) {
         const text = (node.textContent || "").replace(/\s+/g, " ").trim();
-        if (text) out.push(text);
+        if (text) entries.push({ text, node });
       }
       node = walker.nextNode();
     }
-    if (!out.length) {
+    if (!entries.length) {
       const direct = (root.textContent || "").replace(/\s+/g, " ").trim();
-      if (direct) out.push(direct);
+      if (direct) entries.push({ text: direct, node: root });
     }
-    return out;
+    return { texts: entries.map((entry) => entry.text), entries };
   }
 
   function findSearch(doc) {
@@ -970,7 +1727,8 @@
 
   function writeSearch(input, query) {
     if (palette) palette.touchedSearch = true;
-    input.focus();
+    focusNoScroll(input);
+    updateProxyFocus();
     input.select();
     let wrote = false;
     try {
@@ -1053,9 +1811,9 @@
 
   function pageIsDark() {
     const sources = [
-      document.body,
       document.querySelector("[role='main']"),
       document.querySelector("[role='navigation']"),
+      document.body,
       document.documentElement,
     ].filter(Boolean);
     for (const source of sources) {

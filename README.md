@@ -6,12 +6,13 @@ Jump to direct messages, group chats, and spaces already in your sidebar instant
 
 ## Features
 
-- **Instant local matching** across visible sidebar DMs, groups, and spaces with multi-token, word-prefix, initials, diacritic-insensitive, and fuzzy subsequence ranking.
+- **Instant local matching** across visible sidebar DMs, groups, and spaces with multi-token, word-prefix, initials, diacritic-insensitive, and boundary-aware fuzzy ranking.
+- **Smart empty-state ordering:** surfaces unread chats and mentions first, followed by your most recent tab-session chats (so `Cmd+K` → `Enter` jumps right back to your previous chat), while demoting the chat you are already viewing.
+- **Lightweight scope filtering:** start a query with `@` to filter people/DMs/groups or `#` to filter spaces.
 - **Directory search** powered by Google Chat's own search endpoint (no extra APIs or auth tokens) so you can find people outside your recent sidebar and start a DM.
-- **Match highlighting** with full Unicode and emoji support (including spaces with emojis in their names).
-- **Automatic light & dark theme** matching Google Chat's active surface color.
+- **Match highlighting & clear visual hierarchy** with full Unicode/emoji support, type icons, unread/draft/mention cues, and automatic light & dark theme detection.
 - **Frame-safe** across Google Chat's subframes and embedded layouts.
-- **Privacy-first:** runs strictly on `https://chat.google.com/*`, stores nothing, has no background service worker, and makes zero external network requests.
+- **Privacy-first:** runs strictly on `https://chat.google.com/*`, stores nothing on disk (recency is tab-session memory only), has no background service worker, and makes zero external network requests.
 
 ## Keyboard Shortcuts
 
@@ -21,10 +22,11 @@ Jump to direct messages, group chats, and spaces already in your sidebar instant
 | `↑` / `↓` | Move selection up / down |
 | `Ctrl+P` / `Ctrl+N` | Move selection up / down (macOS) |
 | `PageUp` / `PageDown` | Jump 5 results up / down |
+| `@` / `#` prefix | Filter to DMs/people (`@`) or spaces (`#`) |
 | `Enter` | Open selected chat, space, person, or message search |
 | `Esc` | Close switcher and restore prior focus |
 
-Standard text editing (`Backspace`, `Option/Ctrl+Backspace`, `Cmd+Backspace`, `Delete`, `←`/`→`, `Home`/`End`, `Cmd/Ctrl+A`, `Cmd/Ctrl+V`, `Cmd/Ctrl+C`, `Cmd/Ctrl+X`) works inside the palette even while Google Chat's background search suggestions are active.
+Standard text editing (`Backspace`, `Option/Ctrl+Backspace`, `Cmd+Backspace`, `Delete`, `←`/`→`, `Shift+←`/`→`, `Home`/`End`, `Cmd/Ctrl+A`, `Cmd/Ctrl+Z`, `Cmd/Ctrl+V`, `Cmd/Ctrl+C`, `Cmd/Ctrl+X`, macOS `Ctrl+A/E/U/W/B/F/H/D`, `AltGr`, and IME composition) works inside the palette even while Google Chat's background search suggestions are active.
 
 ## Installation
 

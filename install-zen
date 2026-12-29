@@ -59,15 +59,25 @@ for zen_dir in zen_dirs:
             print(candidates[0][2])
             sys.exit(0)
 
+    fallback_profile = None
     for section in cfg.sections():
-        if section.startswith("Profile") and cfg.get(section, "Default", fallback="0") == "1":
+        if section.startswith("Profile"):
             rel_path = cfg.get(section, "Path", fallback=None)
             is_rel = cfg.get(section, "IsRelative", fallback="1") == "1"
-            if rel_path:
-                full = os.path.join(zen_dir, rel_path) if is_rel else rel_path
-                if os.path.isdir(full):
-                    print(full)
-                    sys.exit(0)
+            if not rel_path:
+                continue
+            full = os.path.join(zen_dir, rel_path) if is_rel else rel_path
+            if not os.path.isdir(full):
+                continue
+            if cfg.get(section, "Default", fallback="0") == "1":
+                print(full)
+                sys.exit(0)
+            if fallback_profile is None:
+                fallback_profile = full
+
+    if fallback_profile:
+        print(fallback_profile)
+        sys.exit(0)
 
 sys.exit("Could not resolve an existing Zen profile. Checked: " + ", ".join(checked) + ". Set ZEN_PROFILE to override.")
 PY
@@ -93,7 +103,15 @@ with zipfile.ZipFile(sys.argv[1], "r") as zf:
     bad = zf.testzip()
     if bad is not None:
         sys.exit("Corrupt zip entry: " + bad)
-    json.loads(zf.read("manifest.json").decode("utf-8"))
+    manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+    names = set(zf.namelist())
+    required = list((manifest.get("icons") or {}).values())
+    for script in manifest.get("content_scripts") or []:
+        required.extend(script.get("js") or [])
+        required.extend(script.get("css") or [])
+    missing = [path for path in required if path not in names]
+    if missing:
+        sys.exit("Archive missing manifest entries: " + ", ".join(missing))
 PY
 
 mv -f "$TMP_XPI" "$XPI"
@@ -105,10 +123,20 @@ mv -f "$TMP_INSTALL" "$PROFILE/extensions/${ID}.xpi"
 
 USER_JS="$PROFILE/user.js"
 touch "$USER_JS"
-grep -Eq '^[[:space:]]*user_pref\("xpinstall\.signatures\.required",[[:space:]]*false\);' "$USER_JS" \
-  || printf '\n%s\n' 'user_pref("xpinstall.signatures.required", false);' >> "$USER_JS"
-grep -Eq '^[[:space:]]*user_pref\("extensions\.autoDisableScopes",[[:space:]]*0\);' "$USER_JS" \
-  || printf '%s\n' 'user_pref("extensions.autoDisableScopes", 0);' >> "$USER_JS"
+ensure_user_js_pref() {
+  local pattern="$1"
+  local line="$2"
+  if ! grep -Eq "$pattern" "$USER_JS"; then
+    if [[ -s "$USER_JS" ]] && [[ -n "$(tail -c 1 "$USER_JS")" ]]; then
+      printf '\n' >> "$USER_JS"
+    fi
+    printf '%s\n' "$line" >> "$USER_JS"
+  fi
+}
+ensure_user_js_pref '^[[:space:]]*user_pref\("xpinstall\.signatures\.required",[[:space:]]*false\);' \
+  'user_pref("xpinstall.signatures.required", false);'
+ensure_user_js_pref '^[[:space:]]*user_pref\("extensions\.autoDisableScopes",[[:space:]]*0\);' \
+  'user_pref("extensions.autoDisableScopes", 0);'
 
 PREFS_CHANGED="$(python3 - "$PROFILE/extension-preferences.json" "$ID" << 'PY'
 import json, os, sys
@@ -116,19 +144,35 @@ import json, os, sys
 path, ext_id = sys.argv[1], sys.argv[2]
 try:
     with open(path, "r", encoding="utf-8") as handle:
-        original = json.load(handle)
+        raw = handle.read()
+    original = json.loads(raw) if raw.strip() else {}
 except FileNotFoundError:
     original = {}
+except json.JSONDecodeError as exc:
+    print(f"Warning: could not parse {path}: {exc}. Skipping permission update.", file=sys.stderr)
+    print("skipped")
+    sys.exit(0)
+
+if not isinstance(original, dict):
+    print(f"Warning: unexpected JSON root in {path}. Skipping permission update.", file=sys.stderr)
+    print("skipped")
+    sys.exit(0)
 
 data = json.loads(json.dumps(original))
-entry = data.get(ext_id) or {"permissions": [], "origins": [], "data_collection": []}
+existing = data.get(ext_id)
+entry = existing if isinstance(existing, dict) else {"permissions": [], "origins": [], "data_collection": []}
 perms = entry.setdefault("permissions", [])
+if not isinstance(perms, list):
+    perms = entry["permissions"] = []
 if "internal:privateBrowsingAllowed" not in perms:
     perms.append("internal:privateBrowsingAllowed")
 origins = entry.setdefault("origins", [])
+if not isinstance(origins, list):
+    origins = entry["origins"] = []
 if "https://chat.google.com/*" not in origins:
     origins.append("https://chat.google.com/*")
-entry.setdefault("data_collection", [])
+if not isinstance(entry.get("data_collection"), list):
+    entry["data_collection"] = []
 data[ext_id] = entry
 
 if data == original:
@@ -146,7 +190,7 @@ PY
 
 echo "Installed ${ID} into:"
 echo "  $PROFILE/extensions/${ID}.xpi"
-if pgrep -x zen >/dev/null 2>&1 || pgrep -x zen-bin >/dev/null 2>&1; then
+if pgrep -ix zen >/dev/null 2>&1 || pgrep -ix zen-bin >/dev/null 2>&1; then
   echo "Zen is currently running. Quit and reopen Zen to load the updated extension."
   if [[ "$PREFS_CHANGED" == "updated" ]]; then
     echo "Note: extension-preferences.json was updated while Zen was running; if permissions do not stick after restart, quit Zen and re-run ./install-zen."
