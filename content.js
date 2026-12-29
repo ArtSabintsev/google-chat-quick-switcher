@@ -1239,47 +1239,48 @@
 
       const meta = document.createElement("span");
       meta.className = "gqs-meta";
+      let showKind = true;
       if (item.mentioned) {
-        const mentionBadge = document.createElement("span");
-        mentionBadge.className = "gqs-badge gqs-badge-mention";
-        mentionBadge.textContent = "Mention";
-        meta.appendChild(mentionBadge);
-      }
-      if (item.unread) {
-        if (item.unreadCount > 0) {
-          const count = document.createElement("span");
-          count.className = "gqs-unread-count";
-          count.textContent = item.unreadCount > 99 ? "99+" : String(item.unreadCount);
-          meta.appendChild(count);
-        } else {
-          const dot = document.createElement("span");
-          dot.className = "gqs-unread-dot";
-          dot.setAttribute("aria-hidden", "true");
-          meta.appendChild(dot);
-        }
-      }
-      if (item.hasDraft) {
+        const mention = document.createElement("span");
+        mention.className = "gqs-unread-count gqs-unread-mention";
+        const countText = item.unreadCount > 99 ? "99+" : String(item.unreadCount);
+        mention.textContent = item.unreadCount > 0 ? "@" + countText : "@";
+        const mentionLabel =
+          item.unreadCount > 0 ? "Mentioned, " + item.unreadCount + " unread" : "Mentioned";
+        mention.setAttribute("aria-label", mentionLabel);
+        mention.title = mentionLabel;
+        meta.appendChild(mention);
+      } else if (item.unreadCount > 0) {
+        const count = document.createElement("span");
+        count.className = "gqs-unread-count";
+        count.textContent = item.unreadCount > 99 ? "99+" : String(item.unreadCount);
+        const countLabel = item.unreadCount + " unread";
+        count.setAttribute("aria-label", countLabel);
+        count.title = countLabel;
+        meta.appendChild(count);
+      } else if (item.unread) {
+        const dot = document.createElement("span");
+        dot.className = "gqs-unread-dot";
+        dot.setAttribute("aria-hidden", "true");
+        meta.appendChild(dot);
+      } else if (item.hasDraft) {
         const draftBadge = document.createElement("span");
         draftBadge.className = "gqs-badge gqs-badge-draft";
         draftBadge.textContent = "Draft";
         meta.appendChild(draftBadge);
-      }
-      if (item.isCurrent) {
+      } else if (item.isCurrent) {
         const currentBadge = document.createElement("span");
         currentBadge.className = "gqs-badge gqs-badge-current";
         currentBadge.textContent = "Current";
         meta.appendChild(currentBadge);
+        showKind = false;
       }
-      const kind = document.createElement("span");
-      kind.className = "gqs-kind";
-      kind.textContent = item.kind;
-      meta.appendChild(kind);
-
-      const enterHint = document.createElement("span");
-      enterHint.className = "gqs-enter-hint";
-      enterHint.setAttribute("aria-hidden", "true");
-      enterHint.textContent = "↵";
-      meta.appendChild(enterHint);
+      if (showKind && item.kind) {
+        const kind = document.createElement("span");
+        kind.className = "gqs-kind";
+        kind.textContent = item.kind;
+        meta.appendChild(kind);
+      }
 
       row.append(icon, copy, meta);
 
